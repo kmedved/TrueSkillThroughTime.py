@@ -796,6 +796,196 @@ class tests(unittest.TestCase):
         self.assertAlmostEqual(h.geometric_mean(), 0.487397868228223)
 
 
+    # ==========================================
+    # Prediction, What-If & Counterfactual Tests
+    # ==========================================
+
+    def test_predict_2teams_dominant(self):
+        """Stronger player should have higher win probability."""
+        composition = [[["a"], ["b"]]] * 20
+        results = [[1, 0]] * 20  # a always wins
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        probs = h.predict([["a"], ["b"]])
+        # a should be heavily favored
+        self.assertGreater(probs[0], 0.7)
+        self.assertLess(probs[2], 0.3)
+        # probabilities sum to 1
+        self.assertAlmostEqual(sum(probs), 1.0, places=5)
+
+    def test_predict_2teams_even(self):
+        """Equal players should have ~50/50 win probability."""
+        composition = [[["a"], ["b"]], [["b"], ["a"]]]
+        results = [[1, 0], [1, 0]]  # each wins once
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        probs = h.predict([["a"], ["b"]])
+        # should be close to 50/50
+        self.assertAlmostEqual(probs[0], 0.5, places=1)
+        self.assertAlmostEqual(probs[2], 0.5, places=1)
+
+    def test_predict_with_draw(self):
+        """Prediction with draw probability should have non-zero draw prob."""
+        composition = [[["a"], ["b"]]] * 10
+        results = [[1, 0]] * 10
+        h = ttt.History(composition, results, p_draw=0.25)
+        h.convergence(verbose=False)
+        probs = h.predict([["a"], ["b"]])
+        self.assertGreater(probs[1], 0.0)  # draw probability > 0
+        self.assertAlmostEqual(sum(probs), 1.0, places=5)
+
+    def test_predict_3teams(self):
+        """Prediction for 3-team free-for-all."""
+        composition = [[["a"], ["b"], ["c"]]] * 15
+        results = [[3, 2, 1]] * 15  # a always first, b second, c last
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        probs = h.predict([["a"], ["b"], ["c"]])
+        self.assertEqual(len(probs), 3)
+        self.assertGreater(probs[0], probs[1])  # a > b
+        self.assertGreater(probs[1], probs[2])  # b > c
+        self.assertAlmostEqual(sum(probs), 1.0, places=1)
+
+    def test_predict_standalone_function(self):
+        """Standalone predict() function works with History."""
+        composition = [[["a"], ["b"]]] * 10
+        results = [[1, 0]] * 10
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        probs = ttt.predict([["a"], ["b"]], history=h)
+        self.assertEqual(len(probs), 3)
+        self.assertAlmostEqual(sum(probs), 1.0, places=5)
+
+    def test_predict_with_player_objects(self):
+        """predict() works with Player objects directly."""
+        p1 = ttt.Player(ttt.Gaussian(3, 1))
+        p2 = ttt.Player(ttt.Gaussian(0, 1))
+        probs = ttt.predict([[p1], [p2]])
+        self.assertGreater(probs[0], 0.9)  # p1 strongly favored
+
+    def test_match_quality_even(self):
+        """Even matchup should have high quality."""
+        p1 = ttt.Player(ttt.Gaussian(0, 1))
+        p2 = ttt.Player(ttt.Gaussian(0, 1))
+        q = ttt.match_quality([[p1], [p2]])
+        self.assertGreater(q, 0.9)
+
+    def test_match_quality_mismatch(self):
+        """Mismatched players should have low quality."""
+        p1 = ttt.Player(ttt.Gaussian(10, 1))
+        p2 = ttt.Player(ttt.Gaussian(0, 1))
+        q = ttt.match_quality([[p1], [p2]])
+        self.assertLess(q, 0.01)
+
+    def test_match_quality_from_history(self):
+        """quality() method works from History."""
+        composition = [[["a"], ["b"]]] * 10
+        results = [[1, 0]] * 10
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        q = h.quality([["a"], ["b"]])
+        self.assertGreater(q, 0.0)
+        self.assertLessEqual(q, 1.0)
+
+    def test_match_quality_3teams(self):
+        """quality() works for 3-team matchups."""
+        p1 = ttt.Player(ttt.Gaussian(0, 1))
+        p2 = ttt.Player(ttt.Gaussian(0, 1))
+        p3 = ttt.Player(ttt.Gaussian(0, 1))
+        q = ttt.match_quality([[p1], [p2], [p3]])
+        self.assertGreater(q, 0.9)
+
+    def test_forecast_skill_growth(self):
+        """Forecasted uncertainty should grow over time."""
+        composition = [[["a"], ["b"]]] * 10
+        results = [[1, 0]] * 10
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        trajectory = h.forecast("a", n_steps=5)
+        self.assertEqual(len(trajectory), 5)
+        # sigma should grow monotonically
+        for i in range(1, len(trajectory)):
+            self.assertGreater(trajectory[i][1].sigma, trajectory[i-1][1].sigma)
+        # mu should stay constant (no information about direction)
+        for i in range(1, len(trajectory)):
+            self.assertAlmostEqual(trajectory[i][1].mu, trajectory[0][1].mu, places=5)
+
+    def test_forecast_time_values(self):
+        """Forecast times should be sequential from last observed time."""
+        composition = [[["a"], ["b"]]] * 5
+        results = [[1, 0]] * 5
+        times = [0, 1, 2, 3, 4]
+        h = ttt.History(composition, results, times=times)
+        h.convergence(verbose=False)
+        trajectory = h.forecast("a", n_steps=3, time_step=2.0)
+        self.assertAlmostEqual(trajectory[0][0], 6.0)
+        self.assertAlmostEqual(trajectory[1][0], 8.0)
+        self.assertAlmostEqual(trajectory[2][0], 10.0)
+
+    def test_counterfactual_changes_skills(self):
+        """Counterfactual with reversed result should change skill estimates."""
+        composition = [[["a"], ["b"]], [["b"], ["c"]], [["c"], ["a"]]]
+        results = [[1, 0], [1, 0], [1, 0]]  # a>b, b>c, c>a (cycle)
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        # What if a had beaten c in game 3 (instead of c beating a)?
+        alt = h.counterfactual(2, 0, [0, 1])
+        lc_orig = h.learning_curves(who=["a"])
+        lc_alt = alt.learning_curves(who=["a"])
+        # a's final skill should be higher in the counterfactual
+        orig_final = lc_orig["a"][-1][1].mu
+        alt_final = lc_alt["a"][-1][1].mu
+        self.assertGreater(alt_final, orig_final)
+
+    def test_counterfactual_preserves_original(self):
+        """Counterfactual should not modify the original History."""
+        composition = [[["a"], ["b"]], [["b"], ["c"]]]
+        results = [[1, 0], [1, 0]]
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        lc_before = h.learning_curves(who=["a"])
+        mu_before = lc_before["a"][-1][1].mu
+        _ = h.counterfactual(0, 0, [0, 1])
+        lc_after = h.learning_curves(who=["a"])
+        mu_after = lc_after["a"][-1][1].mu
+        self.assertAlmostEqual(mu_before, mu_after, places=10)
+
+    def test_rankings(self):
+        """Rankings should order players by skill."""
+        composition = [[["a"], ["b"]], [["b"], ["c"]], [["a"], ["c"]]]
+        results = [[1, 0], [1, 0], [1, 0]]  # a > b > c
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        rankings = h.rankings()
+        names = [name for name, _ in rankings]
+        self.assertEqual(names[0], "a")
+        self.assertEqual(names[-1], "c")
+
+    def test_rankings_subset(self):
+        """Rankings with who parameter should only include specified players."""
+        composition = [[["a"], ["b"]], [["b"], ["c"]], [["a"], ["c"]]]
+        results = [[1, 0], [1, 0], [1, 0]]
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        rankings = h.rankings(who=["a", "c"])
+        names = [name for name, _ in rankings]
+        self.assertEqual(len(names), 2)
+        self.assertIn("a", names)
+        self.assertIn("c", names)
+        self.assertNotIn("b", names)
+
+    def test_predict_unknown_player_uses_prior(self):
+        """Predicting with an unknown player should use the prior."""
+        composition = [[["a"], ["b"]]] * 20
+        results = [[1, 0]] * 20
+        h = ttt.History(composition, results)
+        h.convergence(verbose=False)
+        # "newcomer" has never played - should use default prior
+        probs = h.predict([["a"], ["newcomer"]])
+        # a should be favored over a newcomer with default prior
+        self.assertGreater(probs[0], 0.5)
+
+
 if __name__ == "__main__":
     """Run all tests when script is executed directly."""
     unittest.main()

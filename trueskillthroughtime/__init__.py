@@ -39,7 +39,7 @@ from scipy.optimize import minimize
 import copy
 
 
-__all__ = ['MU', 'SIGMA', 'Gaussian', 'N01', 'N00', 'Ninf', 'Nms', 'Player', 'Game', 'History' ]
+__all__ = ['MU', 'SIGMA', 'Gaussian', 'N01', 'N00', 'Ninf', 'Nms', 'Player', 'Game', 'History', 'predict', 'match_quality' ]
 
 MU = 0.0
 SIGMA = 6
@@ -1192,6 +1192,159 @@ class History(object):
                           for e in bevidence])
         return math.exp(self.log_evidence() / unveil_size)
 
+    def predict(self, teams, p_draw=None, weights=None):
+        """
+        Predict outcome probabilities for a hypothetical match.
+
+        Uses current posterior skill estimates from this History to predict
+        the outcome of a match between the given teams.
+
+        Args:
+            teams: List of teams, each team is a list of player name strings
+            p_draw: Draw probability (default: uses History's p_draw)
+            weights: Player weights (default: all 1.0)
+
+        Returns:
+            For 2 teams: [P(team1 wins), P(draw), P(team2 wins)]
+            For N teams: [P(team_i wins)] for each team i
+
+        Example:
+            >>> h = History([[[\"a\"],[\"b\"]],[[\"b\"],[\"c\"]]], [[1,0],[1,0]])
+            >>> h.convergence(verbose=False)
+            >>> h.predict([[\"a\"],[\"c\"]])
+            [0.82..., 0.0, 0.17...]
+        """
+        if p_draw is None:
+            p_draw = self.p_draw
+        return predict(teams, history=self, p_draw=p_draw, weights=weights)
+
+    def forecast(self, name, n_steps=1, time_step=1.0):
+        """
+        Project a player's skill trajectory into the future with uncertainty.
+
+        Uses the player's latest posterior and gamma (skill drift rate) to
+        extrapolate how skill uncertainty grows over time when no games are played.
+
+        Args:
+            name: Player name string
+            n_steps: Number of future time steps to project (default: 1)
+            time_step: Duration of each time step (default: 1.0)
+
+        Returns:
+            list: List of (time, Gaussian) tuples representing projected skill
+                  at each future time point. The mean stays constant (no
+                  information about direction of change) while sigma grows
+                  as sqrt(elapsed * gamma²) reflecting increasing uncertainty.
+
+        Example:
+            >>> h = History([[[\"a\"],[\"b\"]]], [[1,0]])
+            >>> h.convergence(verbose=False)
+            >>> trajectory = h.forecast(\"a\", n_steps=5)
+            >>> for t, skill in trajectory:
+            ...     print(f\"t={t}: mu={skill.mu:.2f}, sigma={skill.sigma:.2f}\")
+        """
+        current = _latest_posterior(self, name)
+        gamma = self.priors[name].gamma
+        # Find the latest time for this player
+        last_time = 0
+        for b in reversed(range(len(self.bskills))):
+            if name in self.bskills[b]:
+                last_time = self.btimes[b]
+                break
+
+        trajectory = []
+        for step in range(1, n_steps + 1):
+            elapsed = step * time_step
+            drift_sigma = min(math.sqrt(elapsed * gamma**2), 1.67 * self.sigma)
+            projected = current + Gaussian(0, drift_sigma)
+            trajectory.append((last_time + elapsed, projected))
+        return trajectory
+
+    def counterfactual(self, batch_index, event_index, new_result,
+                       iterations=8, epsilon=1e-5):
+        """
+        Re-run inference under an alternate game outcome.
+
+        Creates a deep copy of this History, replaces the result of a specific
+        game, and re-converges. This answers \"what if?\" questions like
+        \"What if team A had won that game instead of team B?\"
+
+        This exploits TrueSkill Through Time's unique bidirectional inference:
+        changing a single past result propagates both forward (affecting future
+        estimates) and backward (revising earlier estimates with the new
+        information).
+
+        Args:
+            batch_index: Index of the batch containing the game
+            event_index: Index of the game within the batch
+            new_result: New result list for the game (e.g., [0, 1] reverses
+                       a [1, 0] outcome)
+            iterations: Max convergence iterations (default: 8)
+            epsilon: Convergence threshold (default: 1e-5)
+
+        Returns:
+            History: A new History object with altered result and re-converged
+                    skill estimates. Compare learning_curves() between original
+                    and counterfactual to see the impact.
+
+        Example:
+            >>> h = History([[[\"a\"],[\"b\"]],[[\"b\"],[\"c\"]],[[\"c\"],[\"a\"]]],
+            ...             [[1,0],[1,0],[1,0]])
+            >>> h.convergence(verbose=False)
+            >>> # What if \"a\" had beaten \"c\" in game 3?
+            >>> alt = h.counterfactual(2, 0, [0, 1])
+            >>> lc_orig = h.learning_curves(who=[\"a\"])
+            >>> lc_alt = alt.learning_curves(who=[\"a\"])
+        """
+        alt = copy.deepcopy(self)
+        alt.bresults[batch_index][event_index] = new_result
+        # Reset all likelihoods to force re-convergence
+        for b in range(len(alt.bskills)):
+            for name in alt.bskills[b]:
+                alt.bskills[b][name].likelihoods = [
+                    Ninf for _ in alt.bskills[b][name].likelihoods]
+        alt.bevidence = [[None for _ in batch] for batch in alt.bevidence]
+        alt.convergence(iterations=iterations, epsilon=epsilon, verbose=False)
+        return alt
+
+    def quality(self, teams, weights=None):
+        """
+        Compute the quality (fairness) of a hypothetical match.
+
+        Args:
+            teams: List of teams, each team is a list of player name strings
+            weights: Player weights (default: all 1.0)
+
+        Returns:
+            float: Match quality between 0.0 (mismatch) and 1.0 (perfectly even)
+        """
+        return match_quality(teams, history=self, weights=weights)
+
+    def rankings(self, who=None):
+        """
+        Generate global rankings from latest posterior skill estimates.
+
+        Args:
+            who: List of player names to rank (default: all players)
+
+        Returns:
+            list: List of (name, Gaussian) tuples sorted by mu descending.
+                  Each Gaussian represents the player's latest skill posterior.
+
+        Example:
+            >>> h = History([[[\"a\"],[\"b\"]],[[\"b\"],[\"c\"]]], [[1,0],[1,0]])
+            >>> h.convergence(verbose=False)
+            >>> for name, skill in h.rankings():
+            ...     print(f\"{name}: {skill.mu:.2f} ± {skill.sigma:.2f}\")
+        """
+        latest = {}
+        for b in range(len(self.bskills)):
+            for name in self.bskills[b]:
+                if who is None or name in who:
+                    latest[name] = self.bskills[b][name].posterior
+        ranked = sorted(latest.items(), key=lambda x: x[1].mu, reverse=True)
+        return ranked
+
     def __getstate__(self):
         """
         Prepare History for pickling (serialization).
@@ -1252,15 +1405,180 @@ class History(object):
 def orden(xs, reverse=True):
     """
     Return indices that sort a list.
-    
+
     Args:
         xs: List to sort
         reverse: Sort in descending order (default: True)
-    
+
     Returns:
         list: Indices of sorted elements
     """
     return [i[0] for i in sorted(enumerate(xs), key=lambda x: x[1], reverse=reverse)]
+
+
+def predict(teams, history=None, p_draw=0.0, weights=None):
+    """
+    Predict outcome probabilities for a hypothetical match.
+
+    Given teams of players (as Player objects or as name strings with a History),
+    computes the probability of each possible ordering of outcomes.
+
+    For 2 teams, returns [P(team1 wins), P(draw), P(team2 wins)].
+    For N teams, returns a dict mapping each team index to their probability
+    of finishing in each position.
+
+    Args:
+        teams: List of teams. Each team is a list of Player objects,
+               or a list of player name strings (requires history).
+        history: History object to look up player skills (required if teams
+                 contain name strings). Uses latest posterior skill estimates.
+        p_draw: Draw probability (default: 0.0). Only used for 2-team predictions.
+        weights: Player contribution weights (default: all 1.0)
+
+    Returns:
+        For 2 teams: list [P(team1 wins), P(draw), P(team2 wins)]
+        For N teams: list of P(team_i wins) for each team i
+
+    Example:
+        >>> h = History([[[\"a\"],[\"b\"]],[[\"b\"],[\"c\"]]], [[1,0],[1,0]])
+        >>> h.convergence(verbose=False)
+        >>> predict([[\"a\"],[\"c\"]], history=h)
+        [0.82..., 0.0, 0.17...]
+    """
+    players = _resolve_teams(teams, history)
+    if weights is None:
+        weights = [[1.0 for _ in t] for t in players]
+
+    # Compute team performance distributions
+    team_perfs = []
+    for t_idx, team in enumerate(players):
+        perf = Gaussian(0, 0)
+        for i, p in enumerate(team):
+            perf = perf + p.performance() * weights[t_idx][i]
+        team_perfs.append(perf)
+
+    if len(teams) == 2:
+        return _predict_2teams(team_perfs[0], team_perfs[1], p_draw, players)
+    else:
+        return _predict_nteams(team_perfs)
+
+
+def _resolve_teams(teams, history):
+    """Convert team name lists to Player objects using History posteriors."""
+    resolved = []
+    for team in teams:
+        resolved_team = []
+        for p in team:
+            if isinstance(p, Player):
+                resolved_team.append(p)
+            elif isinstance(p, str):
+                if history is None:
+                    raise ValueError(
+                        "history is required when teams contain player name strings")
+                skill = _latest_posterior(history, p)
+                resolved_team.append(
+                    Player(skill, history.priors[p].beta, history.priors[p].gamma))
+            else:
+                raise TypeError(f"Expected Player or str, got {type(p)}")
+        resolved.append(resolved_team)
+    return resolved
+
+
+def _latest_posterior(history, name):
+    """Get the latest posterior skill estimate for a player from History."""
+    for b in reversed(range(len(history.bskills))):
+        if name in history.bskills[b]:
+            return history.bskills[b][name].posterior
+    return history.priors[name].prior
+
+
+def _predict_2teams(perf_a, perf_b, p_draw, players):
+    """Predict outcome probabilities for a 2-team match."""
+    # Performance difference: d = perf_a - perf_b
+    diff_mu = perf_a.mu - perf_b.mu
+    diff_sigma = math.sqrt(perf_a.sigma**2 + perf_b.sigma**2)
+
+    if p_draw > 0.0:
+        sd = math.sqrt(
+            sum(p.beta**2 for p in players[0]) +
+            sum(p.beta**2 for p in players[1]))
+        margin = compute_margin(p_draw, sd)
+        p_a_wins = 1.0 - cdf(margin, diff_mu, diff_sigma)
+        p_b_wins = cdf(-margin, diff_mu, diff_sigma)
+        p_tie = 1.0 - p_a_wins - p_b_wins
+        return [p_a_wins, max(0.0, p_tie), p_b_wins]
+    else:
+        p_a_wins = 1.0 - cdf(0.0, diff_mu, diff_sigma)
+        return [p_a_wins, 0.0, 1.0 - p_a_wins]
+
+
+def _predict_nteams(team_perfs, n_samples=10000):
+    """Predict win probabilities for N-team match via Monte Carlo."""
+    n = len(team_perfs)
+    wins = [0] * n
+    rng = np.random.default_rng()
+    for _ in range(n_samples):
+        samples = [rng.normal(t.mu, t.sigma) for t in team_perfs]
+        winner = max(range(n), key=lambda i: samples[i])
+        wins[winner] += 1
+    return [w / n_samples for w in wins]
+
+
+def match_quality(teams, history=None, weights=None):
+    """
+    Compute the quality of a hypothetical match (0 to 1).
+
+    Quality measures how competitive/fair a match is. A quality of 1.0 means
+    perfectly even teams; quality approaching 0.0 means a massive mismatch.
+
+    Based on the draw probability framework: quality equals the probability
+    density of a draw (performance difference = 0) relative to its maximum
+    possible value.
+
+    Args:
+        teams: List of teams (Player objects or name strings with history)
+        history: History object for looking up skills (if using name strings)
+        weights: Player contribution weights (default: all 1.0)
+
+    Returns:
+        float: Match quality between 0.0 (mismatch) and 1.0 (perfectly even)
+
+    Example:
+        >>> h = History([[[\"a\"],[\"b\"]]], [[1,0]])
+        >>> h.convergence(verbose=False)
+        >>> match_quality([[\"a\"],[\"b\"]], history=h)
+        0.95...
+    """
+    players = _resolve_teams(teams, history)
+    if weights is None:
+        weights = [[1.0 for _ in t] for t in players]
+
+    # Compute team performance distributions
+    team_perfs = []
+    for t_idx, team in enumerate(players):
+        perf = Gaussian(0, 0)
+        for i, p in enumerate(team):
+            perf = perf + p.performance() * weights[t_idx][i]
+        team_perfs.append(perf)
+
+    if len(teams) == 2:
+        diff_mu = team_perfs[0].mu - team_perfs[1].mu
+        diff_sigma = math.sqrt(team_perfs[0].sigma**2 + team_perfs[1].sigma**2)
+        # Quality = pdf(0) / pdf_max, where pdf_max = pdf at mu (mode)
+        # For Gaussian: pdf(0)/pdf(mu) = exp(-mu²/(2*sigma²))
+        return math.exp(-(diff_mu**2) / (2 * diff_sigma**2))
+    else:
+        # For N teams, use pairwise average quality
+        n = len(team_perfs)
+        total = 0.0
+        count = 0
+        for i in range(n):
+            for j in range(i+1, n):
+                diff_mu = team_perfs[i].mu - team_perfs[j].mu
+                diff_sigma = math.sqrt(team_perfs[i].sigma**2 + team_perfs[j].sigma**2)
+                total += math.exp(-(diff_mu**2) / (2 * diff_sigma**2))
+                count += 1
+        return total / count
 
 
 
